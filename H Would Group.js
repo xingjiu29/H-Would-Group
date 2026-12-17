@@ -73,24 +73,200 @@
     return opts;
   }
 
-  function handleStaticConfigRequest() {
-    if (typeof $request === "undefined" || !$request || typeof $request.body !== "string") {
-      $done({});
-      return;
+  function utf8Bytes(str) {
+    const out = [];
+    for (let i = 0; i < str.length; i++) {
+      let c = str.charCodeAt(i);
+      if (c < 0x80) {
+        out.push(c);
+      } else if (c < 0x800) {
+        out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+      } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < str.length) {
+        const next = str.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          c = 0x10000 + ((c - 0xd800) << 10) + (next - 0xdc00);
+          i++;
+          out.push(
+            0xf0 | (c >> 18),
+            0x80 | ((c >> 12) & 0x3f),
+            0x80 | ((c >> 6) & 0x3f),
+            0x80 | (c & 0x3f)
+          );
+        } else {
+          out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+        }
+      } else {
+        out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+      }
     }
-    let bodyObj;
+    return out;
+  }
+
+  const MD5_S = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+  ];
+  const MD5_K = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+  ];
+
+  function md5Utf8(str) {
+    const bytes = utf8Bytes(str);
+    const origBitLen = bytes.length * 8;
+    bytes.push(0x80);
+    while (bytes.length % 64 !== 56) bytes.push(0);
+    const lo = origBitLen >>> 0;
+    const hi = Math.floor(origBitLen / 4294967296) >>> 0;
+    bytes.push(
+      lo & 0xff, (lo >>> 8) & 0xff, (lo >>> 16) & 0xff, (lo >>> 24) & 0xff,
+      hi & 0xff, (hi >>> 8) & 0xff, (hi >>> 16) & 0xff, (hi >>> 24) & 0xff
+    );
+
+    let a0 = 0x67452301;
+    let b0 = 0xefcdab89;
+    let c0 = 0x98badcfe;
+    let d0 = 0x10325476;
+    const m = new Array(16);
+
+    for (let offset = 0; offset < bytes.length; offset += 64) {
+      for (let j = 0; j < 16; j++) {
+        const idx = offset + j * 4;
+        m[j] =
+          bytes[idx] |
+          (bytes[idx + 1] << 8) |
+          (bytes[idx + 2] << 16) |
+          (bytes[idx + 3] << 24);
+      }
+      let a = a0;
+      let b = b0;
+      let c = c0;
+      let d = d0;
+      for (let i = 0; i < 64; i++) {
+        let f, g;
+        if (i < 16) {
+          f = (b & c) | (~b & d);
+          g = i;
+        } else if (i < 32) {
+          f = (d & b) | (~d & c);
+          g = (5 * i + 1) % 16;
+        } else if (i < 48) {
+          f = b ^ c ^ d;
+          g = (3 * i + 5) % 16;
+        } else {
+          f = c ^ (b | ~d);
+          g = (7 * i) % 16;
+        }
+        const sum = (a + f + MD5_K[i] + m[g]) | 0;
+        const rot = (sum << MD5_S[i]) | (sum >>> (32 - MD5_S[i]));
+        a = d;
+        d = c;
+        c = b;
+        b = (b + rot) | 0;
+      }
+      a0 = (a0 + a) | 0;
+      b0 = (b0 + b) | 0;
+      c0 = (c0 + c) | 0;
+      d0 = (d0 + d) | 0;
+    }
+
+    function toHexLE(n) {
+      let s = "";
+      for (let i = 0; i < 4; i++) {
+        const v = (n >>> (i * 8)) & 0xff;
+        s += (v < 16 ? "0" : "") + v.toString(16);
+      }
+      return s;
+    }
+    return toHexLE(a0) + toHexLE(b0) + toHexLE(c0) + toHexLE(d0);
+  }
+
+  function getOptsSignature(cfgCode, opts) {
+    if (cfgCode === "tabbarConfig_45") {
+      return (
+        "t:" +
+        (opts.removeTabMall ? "1" : "0") +
+        (opts.removeTabService ? "1" : "0") +
+        (opts.removeTabMember ? "1" : "0")
+      );
+    }
+    if (cfgCode === "HomeConfig_45") {
+      return (
+        "h:" +
+        (opts.removeHomeNewGuest ? "1" : "0") +
+        (opts.removeHomeQuickEntry ? "1" : "0") +
+        (opts.removeHomeMember ? "1" : "0") +
+        (opts.removeHomeActivity ? "1" : "0") +
+        (opts.removeHomeBrand ? "1" : "0") +
+        (opts.removeHomeAbout ? "1" : "0")
+      );
+    }
+    if (cfgCode === "PersonalConfig") {
+      return "p:" + (opts.removeMeTools ? "1" : "0");
+    }
+    if (cfgCode === "memberCenterMarketingConfig") {
+      return "m:1";
+    }
+    return "";
+  }
+
+  function makeNextVersion(prevVer) {
+    const tail = String(Date.now()).slice(-11);
+    const padTail = ("00000000000" + tail).slice(-11);
+    let num = Number("209" + padTail);
+    if (typeof prevVer === "string" && prevVer.length >= 17 && prevVer.indexOf("PRD") === 0) {
+      const prevNum = Number(prevVer.slice(3, 17));
+      if (!isNaN(prevNum) && num <= prevNum) {
+        num = prevNum + 1;
+      }
+    }
+    return "PRD" + String(num);
+  }
+
+  function appendQueryParam(url, key, val) {
+    const sep = url.indexOf("?") === -1 ? "?" : "&";
+    return url + sep + encodeURIComponent(key) + "=" + encodeURIComponent(val);
+  }
+
+  function extractQueryParam(url, key) {
+    const qIdx = url.indexOf("?");
+    if (qIdx === -1) return "";
+    const query = url.slice(qIdx + 1);
+    const pairs = query.split("&");
+    for (let i = 0; i < pairs.length; i++) {
+      const eq = pairs[i].indexOf("=");
+      if (eq <= 0) continue;
+      if (decodeURIComponent(pairs[i].slice(0, eq)) === key) {
+        return decodeURIComponent(pairs[i].slice(eq + 1));
+      }
+    }
+    return "";
+  }
+
+  function readStore(key) {
     try {
-      bodyObj = JSON.parse($request.body);
-    } catch (e) {
-      $done({});
-      return;
-    }
-    if (bodyObj && FORCE_REFRESH_CFGS[bodyObj.cfgCode] && bodyObj.cfgVersion) {
-      bodyObj.cfgVersion = "";
-      $done({ body: JSON.stringify(bodyObj) });
-      return;
-    }
-    $done({});
+      if (typeof $persistentStore !== "undefined" && $persistentStore && $persistentStore.read) {
+        const raw = $persistentStore.read(key);
+        if (raw) return JSON.parse(raw);
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  function writeStore(key, val) {
+    try {
+      if (typeof $persistentStore !== "undefined" && $persistentStore && $persistentStore.write) {
+        $persistentStore.write(JSON.stringify(val), key);
+      }
+    } catch (e) {}
   }
 
   function handleTabbarConfig(obj, opts) {
@@ -223,6 +399,140 @@
     return modified;
   }
 
+  function transformStaticConfig(cfgCode, obj, opts, forcedVer) {
+    let modified = false;
+    if (forcedVer && obj.cfgVersion !== forcedVer) {
+      obj.cfgVersion = forcedVer;
+      modified = true;
+    }
+    if (cfgCode === "tabbarConfig_45") {
+      if (handleTabbarConfig(obj, opts)) modified = true;
+    } else if (cfgCode === "HomeConfig_45") {
+      if (handleHomeConfig(obj, opts)) modified = true;
+    } else if (cfgCode === "PersonalConfig") {
+      if (handlePersonalConfig(obj, opts)) modified = true;
+    } else if (cfgCode === "memberCenterMarketingConfig") {
+      if (handleMemberMarketingConfig(obj)) modified = true;
+    }
+    return modified;
+  }
+
+  function handleRequest() {
+    if (typeof $request === "undefined" || !$request) {
+      $done({});
+      return;
+    }
+    const url = $request.url || "";
+
+    if (url.indexOf("/frontconf/") !== -1) {
+      const headers = Object.assign({}, $request.headers || {});
+      let changed = false;
+      for (const k in headers) {
+        const lk = k.toLowerCase();
+        if (lk === "if-none-match" || lk === "if-modified-since") {
+          delete headers[k];
+          changed = true;
+        }
+      }
+      if (changed) {
+        $done({ headers: headers });
+      } else {
+        $done({});
+      }
+      return;
+    }
+
+    if (url.indexOf("/config/getStaticConfig") !== -1 && typeof $request.body === "string") {
+      let bodyObj;
+      try {
+        bodyObj = JSON.parse($request.body);
+      } catch (e) {
+        $done({});
+        return;
+      }
+      if (bodyObj && FORCE_REFRESH_CFGS[bodyObj.cfgCode] && bodyObj.cfgVersion) {
+        bodyObj.cfgVersion = "";
+        $done({ body: JSON.stringify(bodyObj) });
+        return;
+      }
+    }
+
+    $done({});
+  }
+
+  function handleStaticConfigResponse(obj, opts) {
+    if (!obj || obj.ResultType !== 0 || !obj.obj) {
+      $done({});
+      return;
+    }
+    const info = obj.obj;
+    const cfgCode = info.cfgCode;
+    if (!FORCE_REFRESH_CFGS[cfgCode] || !info.url) {
+      $done({});
+      return;
+    }
+
+    const origUrl = String(info.url);
+    const origMd5 = String(info.md5 || "");
+    const optsSig = getOptsSignature(cfgCode, opts);
+    const storeKey = "hz_clean_cfg_v2_" + cfgCode;
+    const cached = readStore(storeKey);
+
+    if (cached && cached.origMd5 === origMd5 && cached.optsSig === optsSig && cached.newVer && cached.newMd5) {
+      info.cfgVersion = cached.newVer;
+      info.md5 = cached.newMd5;
+      info.url = appendQueryParam(origUrl, "_hzver", cached.newVer);
+      info.isSame = false;
+      $done({ body: JSON.stringify(obj) });
+      return;
+    }
+
+    if (typeof $httpClient === "undefined" || !$httpClient || !$httpClient.get) {
+      $done({});
+      return;
+    }
+
+    const newVer = makeNextVersion(cached && cached.newVer);
+    $httpClient.get(
+      {
+        url: origUrl,
+        headers: {
+          "Cache-Control": "no-cache",
+          Pragma: "no-cache",
+        },
+      },
+      function (err, resp, data) {
+        if (err || !data || typeof data !== "string") {
+          $done({});
+          return;
+        }
+        let cfgObj;
+        try {
+          cfgObj = JSON.parse(data);
+        } catch (e) {
+          $done({});
+          return;
+        }
+        transformStaticConfig(cfgCode, cfgObj, opts, newVer);
+        const outBody = JSON.stringify(cfgObj);
+        const newMd5 = md5Utf8(outBody);
+
+        writeStore(storeKey, {
+          origMd5: origMd5,
+          optsSig: optsSig,
+          newVer: newVer,
+          newMd5: newMd5,
+        });
+
+        info.cfgVersion = newVer;
+        info.md5 = newMd5;
+        info.url = appendQueryParam(origUrl, "_hzver", newVer);
+        info.isSame = false;
+        $done({ body: JSON.stringify(obj) });
+      }
+    );
+  }
+
   function handleResponse() {
     if (
       typeof $response === "undefined" ||
@@ -244,6 +554,12 @@
     }
 
     const opts = parseOptions();
+
+    if (url.indexOf("/config/getStaticConfig") !== -1) {
+      handleStaticConfigResponse(obj, opts);
+      return;
+    }
+
     let modified = false;
 
     if (url.indexOf("/start/getAppStartPage") !== -1) {
@@ -293,13 +609,17 @@
         modified = true;
       }
     } else if (url.indexOf("/frontconf/tabbarconfig_45/") !== -1) {
-      modified = handleTabbarConfig(obj, opts);
+      const hzver = extractQueryParam(url, "_hzver");
+      modified = transformStaticConfig("tabbarConfig_45", obj, opts, hzver);
     } else if (url.indexOf("/frontconf/homeconfig_45/") !== -1) {
-      modified = handleHomeConfig(obj, opts);
+      const hzver = extractQueryParam(url, "_hzver");
+      modified = transformStaticConfig("HomeConfig_45", obj, opts, hzver);
     } else if (url.indexOf("/frontconf/personalconfig/") !== -1) {
-      modified = handlePersonalConfig(obj, opts);
+      const hzver = extractQueryParam(url, "_hzver");
+      modified = transformStaticConfig("PersonalConfig", obj, opts, hzver);
     } else if (url.indexOf("/frontconf/membercentermarketingconfig/") !== -1) {
-      modified = handleMemberMarketingConfig(obj);
+      const hzver = extractQueryParam(url, "_hzver");
+      modified = transformStaticConfig("memberCenterMarketingConfig", obj, opts, hzver);
     } else if (url.indexOf("/hotels/hotel/search/defaultword") !== -1) {
       if (opts.removeSearchWord && Array.isArray(obj.content) && obj.content.length > 0) {
         obj.content = [];
@@ -353,7 +673,7 @@
 
   try {
     if (typeof $response === "undefined") {
-      handleStaticConfigRequest();
+      handleRequest();
     } else {
       handleResponse();
     }
