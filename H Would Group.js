@@ -24,14 +24,15 @@
   };
 
   const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
-  const CFG_STORE_PREFIX = "hz_clean_cfg_v3_";
-  const BODY_STORE_PREFIX = "hz_clean_body_v3_";
+  const CFG_STORE_PREFIX = "hz_clean_cfg_v4_";
+  const BODY_STORE_PREFIX = "hz_clean_body_v4_";
+  const RAW_STORE_PREFIX = "hz_clean_raw_v4_";
 
   function toBool(val, fallback) {
     if (typeof val === "boolean") return val;
     if (typeof val === "number") return val !== 0;
     if (typeof val === "string") {
-      const s = val.trim().toLowerCase();
+      const s = val.replace(/^['"]|['"]$/g, "").trim().toLowerCase();
       if (s === "false" || s === "0" || s === "no" || s === "off") return false;
       if (s === "true" || s === "1" || s === "yes" || s === "on") return true;
     }
@@ -50,7 +51,13 @@
       return opts;
     }
     if (typeof $argument === "string") {
-      const trimmed = $argument.trim();
+      let trimmed = $argument.trim();
+      if (
+        (trimmed.length >= 2 && trimmed[0] === '"' && trimmed[trimmed.length - 1] === '"') ||
+        (trimmed.length >= 2 && trimmed[0] === "'" && trimmed[trimmed.length - 1] === "'")
+      ) {
+        trimmed = trimmed.slice(1, -1).trim();
+      }
       if (!trimmed) return opts;
       if (trimmed[0] === "{") {
         try {
@@ -67,8 +74,8 @@
       for (let i = 0; i < pairs.length; i++) {
         const idx = pairs[i].indexOf("=");
         if (idx <= 0) continue;
-        const k = pairs[i].slice(0, idx).trim();
-        const v = pairs[i].slice(idx + 1).trim();
+        const k = pairs[i].slice(0, idx).replace(/^['"]|['"]$/g, "").trim();
+        const v = pairs[i].slice(idx + 1).replace(/^['"]|['"]$/g, "").trim();
         if (Object.prototype.hasOwnProperty.call(DEFAULT_OPTS, k)) {
           opts[k] = toBool(v, DEFAULT_OPTS[k]);
         }
@@ -222,15 +229,23 @@
     return "";
   }
 
-  function makeNextVersion(prevVer) {
+  function parseVerNum(ver) {
+    if (typeof ver === "string" && ver.length >= 17 && ver.indexOf("PRD") === 0) {
+      const n = Number(ver.slice(3, 17));
+      if (!isNaN(n)) return n;
+    }
+    return 0;
+  }
+
+  function makeNextVersion(prevVer, reqVer) {
     const tail = String(Date.now()).slice(-11);
     const padTail = ("00000000000" + tail).slice(-11);
     let num = Number("209" + padTail);
-    if (typeof prevVer === "string" && prevVer.length >= 17 && prevVer.indexOf("PRD") === 0) {
-      const prevNum = Number(prevVer.slice(3, 17));
-      if (!isNaN(prevNum) && num <= prevNum) {
-        num = prevNum + 1;
-      }
+    const p1 = parseVerNum(prevVer);
+    const p2 = parseVerNum(reqVer);
+    const maxPrev = p1 > p2 ? p1 : p2;
+    if (num <= maxPrev) {
+      num = maxPrev + 1;
     }
     return "PRD" + String(num);
   }
@@ -275,9 +290,10 @@
   function writeRawStore(key, str) {
     try {
       if (typeof $persistentStore !== "undefined" && $persistentStore && $persistentStore.write) {
-        $persistentStore.write(String(str), key);
+        return $persistentStore.write(String(str), key);
       }
     } catch (e) {}
+    return false;
   }
 
   function readStore(key) {
@@ -292,8 +308,9 @@
 
   function writeStore(key, val) {
     try {
-      writeRawStore(key, JSON.stringify(val));
+      return writeRawStore(key, JSON.stringify(val));
     } catch (e) {}
+    return false;
   }
 
   function handleTabbarConfig(obj, opts) {
@@ -461,20 +478,178 @@
     return modified;
   }
 
-  function isCacheFresh(cached, optsSig) {
+  function buildStaticConfigResponse(cfgCode, meta) {
+    return {
+      status: 200,
+      headers: { "Content-Type": "application/json;charset=UTF-8" },
+      body: JSON.stringify({
+        ResultType: 0,
+        obj: {
+          alloIncrement: false,
+          cfgCode: cfgCode,
+          cfgVersion: meta.newVer,
+          isSame: false,
+          md5: meta.newMd5,
+          updateConent: "",
+          url: appendQueryParam(meta.origUrl, "_hzver", meta.newVer),
+        },
+      }),
+    };
+  }
+
+  function rebuildFromRaw(cfgCode, rawStr, origUrl, origMd5, opts, prevVer, reqVer, ts) {
+    let cfgObj;
+    try {
+      cfgObj = JSON.parse(rawStr);
+    } catch (e) {
+      return null;
+    }
+    const newVer = makeNextVersion(prevVer, reqVer);
+    transformStaticConfig(cfgCode, cfgObj, opts, newVer);
+    const outBody = JSON.stringify(cfgObj);
+    const newMd5 = md5Utf8(outBody);
+    const meta = {
+      origUrl: origUrl,
+      origMd5: origMd5,
+      optsSig: getOptsSignature(cfgCode, opts),
+      newVer: newVer,
+      newMd5: newMd5,
+      bodyLen: outBody.length,
+      ts: ts || Date.now(),
+    };
+    writeRawStore(BODY_STORE_PREFIX + cfgCode, outBody);
+    writeStore(CFG_STORE_PREFIX + cfgCode, meta);
+    return meta;
+  }
+
+  function handleStaticConfigRequest(bodyObj) {
+    const cfgCode = bodyObj.cfgCode;
+    const reqVer = String(bodyObj.cfgVersion || "");
+    const opts = parseOptions();
+    const optsSig = getOptsSignature(cfgCode, opts);
+    const cached = readStore(CFG_STORE_PREFIX + cfgCode);
+    const now = Date.now();
+    const withinTtl = !!(cached && cached.origUrl && typeof cached.ts === "number" && now - cached.ts <= CACHE_TTL_MS);
+
+    if (withinTtl && cached.optsSig === optsSig && cached.newVer && cached.newMd5) {
+      if (reqVer === cached.newVer) {
+        $done({
+          response: {
+            status: 200,
+            headers: { "Content-Type": "application/json;charset=UTF-8" },
+            body: JSON.stringify({ ResultType: 0, obj: { isSame: true } }),
+          },
+        });
+        return;
+      }
+      if (parseVerNum(reqVer) < parseVerNum(cached.newVer)) {
+        $done({ response: buildStaticConfigResponse(cfgCode, cached) });
+        return;
+      }
+    }
+
+    if (withinTtl) {
+      const rawStr = readRawStore(RAW_STORE_PREFIX + cfgCode);
+      if (rawStr) {
+        const meta = rebuildFromRaw(
+          cfgCode,
+          rawStr,
+          cached.origUrl,
+          cached.origMd5 || "",
+          opts,
+          cached.newVer,
+          reqVer,
+          cached.ts
+        );
+        if (meta) {
+          $done({ response: buildStaticConfigResponse(cfgCode, meta) });
+          return;
+        }
+      }
+    }
+
     if (
-      !cached ||
-      cached.optsSig !== optsSig ||
-      !cached.newVer ||
-      !cached.newMd5 ||
-      !cached.origUrl
+      typeof $httpClient === "undefined" ||
+      !$httpClient ||
+      !$httpClient.post ||
+      !$httpClient.get
     ) {
-      return false;
+      if (bodyObj.cfgVersion) {
+        bodyObj.cfgVersion = "";
+        $done({ body: JSON.stringify(bodyObj) });
+      } else {
+        $done({});
+      }
+      return;
     }
-    if (typeof cached.ts === "number" && Date.now() - cached.ts > CACHE_TTL_MS) {
-      return false;
-    }
-    return true;
+
+    const fetchReqBody = Object.assign({}, bodyObj, { cfgVersion: "" });
+    $httpClient.post(
+      {
+        url: $request.url,
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": "no-cache",
+        },
+        body: JSON.stringify(fetchReqBody),
+      },
+      function (err, resp, data) {
+        if (err || !data || typeof data !== "string") {
+          $done({});
+          return;
+        }
+        let resObj;
+        try {
+          resObj = JSON.parse(data);
+        } catch (e) {
+          $done({});
+          return;
+        }
+        if (!resObj || resObj.ResultType !== 0 || !resObj.obj || !resObj.obj.url) {
+          $done({
+            response: {
+              status: 200,
+              headers: { "Content-Type": "application/json;charset=UTF-8" },
+              body: data,
+            },
+          });
+          return;
+        }
+        const origUrl = String(resObj.obj.url);
+        const origMd5 = String(resObj.obj.md5 || "");
+        $httpClient.get(
+          {
+            url: origUrl,
+            headers: {
+              "Cache-Control": "no-cache",
+              Pragma: "no-cache",
+            },
+          },
+          function (err2, resp2, rawData) {
+            if (err2 || !rawData || typeof rawData !== "string") {
+              $done({});
+              return;
+            }
+            writeRawStore(RAW_STORE_PREFIX + cfgCode, rawData);
+            const meta = rebuildFromRaw(
+              cfgCode,
+              rawData,
+              origUrl,
+              origMd5,
+              opts,
+              cached && cached.newVer,
+              reqVer,
+              Date.now()
+            );
+            if (!meta) {
+              $done({});
+              return;
+            }
+            $done({ response: buildStaticConfigResponse(cfgCode, meta) });
+          }
+        );
+      }
+    );
   }
 
   function handleRequest() {
@@ -491,7 +666,7 @@
         const cached = readStore(CFG_STORE_PREFIX + cfgCode);
         if (cached && cached.newVer === hzver && cached.newMd5) {
           const cachedBody = readRawStore(BODY_STORE_PREFIX + cfgCode);
-          if (cachedBody && md5Utf8(cachedBody) === cached.newMd5) {
+          if (cachedBody && cachedBody.length === cached.bodyLen) {
             $done({
               response: {
                 status: 200,
@@ -533,141 +708,12 @@
         return;
       }
       if (bodyObj && FORCE_REFRESH_CFGS[bodyObj.cfgCode]) {
-        const cfgCode = bodyObj.cfgCode;
-        const opts = parseOptions();
-        const optsSig = getOptsSignature(cfgCode, opts);
-        const cached = readStore(CFG_STORE_PREFIX + cfgCode);
-
-        if (isCacheFresh(cached, optsSig)) {
-          if (bodyObj.cfgVersion === cached.newVer) {
-            $done({
-              response: {
-                status: 200,
-                headers: { "Content-Type": "application/json;charset=UTF-8" },
-                body: JSON.stringify({
-                  ResultType: 0,
-                  obj: { isSame: true },
-                }),
-              },
-            });
-            return;
-          }
-          $done({
-            response: {
-              status: 200,
-              headers: { "Content-Type": "application/json;charset=UTF-8" },
-              body: JSON.stringify({
-                ResultType: 0,
-                obj: {
-                  alloIncrement: false,
-                  cfgCode: cfgCode,
-                  cfgVersion: cached.newVer,
-                  isSame: false,
-                  md5: cached.newMd5,
-                  updateConent: "",
-                  url: appendQueryParam(cached.origUrl, "_hzver", cached.newVer),
-                },
-              }),
-            },
-          });
-          return;
-        }
-
-        if (bodyObj.cfgVersion) {
-          bodyObj.cfgVersion = "";
-          $done({ body: JSON.stringify(bodyObj) });
-          return;
-        }
+        handleStaticConfigRequest(bodyObj);
+        return;
       }
     }
 
     $done({});
-  }
-
-  function handleStaticConfigResponse(obj, opts) {
-    if (!obj || obj.ResultType !== 0 || !obj.obj) {
-      $done({});
-      return;
-    }
-    const info = obj.obj;
-    const cfgCode = info.cfgCode;
-    if (!FORCE_REFRESH_CFGS[cfgCode] || !info.url) {
-      $done({});
-      return;
-    }
-
-    const origUrl = String(info.url);
-    const origMd5 = String(info.md5 || "");
-    const optsSig = getOptsSignature(cfgCode, opts);
-    const storeKey = CFG_STORE_PREFIX + cfgCode;
-    const bodyKey = BODY_STORE_PREFIX + cfgCode;
-    const cached = readStore(storeKey);
-
-    if (
-      cached &&
-      cached.origMd5 === origMd5 &&
-      cached.optsSig === optsSig &&
-      cached.newVer &&
-      cached.newMd5 &&
-      readRawStore(bodyKey)
-    ) {
-      cached.ts = Date.now();
-      writeStore(storeKey, cached);
-      info.cfgVersion = cached.newVer;
-      info.md5 = cached.newMd5;
-      info.url = appendQueryParam(origUrl, "_hzver", cached.newVer);
-      info.isSame = false;
-      $done({ body: JSON.stringify(obj) });
-      return;
-    }
-
-    if (typeof $httpClient === "undefined" || !$httpClient || !$httpClient.get) {
-      $done({});
-      return;
-    }
-
-    const newVer = makeNextVersion(cached && cached.newVer);
-    $httpClient.get(
-      {
-        url: origUrl,
-        headers: {
-          "Cache-Control": "no-cache",
-          Pragma: "no-cache",
-        },
-      },
-      function (err, resp, data) {
-        if (err || !data || typeof data !== "string") {
-          $done({});
-          return;
-        }
-        let cfgObj;
-        try {
-          cfgObj = JSON.parse(data);
-        } catch (e) {
-          $done({});
-          return;
-        }
-        transformStaticConfig(cfgCode, cfgObj, opts, newVer);
-        const outBody = JSON.stringify(cfgObj);
-        const newMd5 = md5Utf8(outBody);
-
-        writeRawStore(bodyKey, outBody);
-        writeStore(storeKey, {
-          origUrl: origUrl,
-          origMd5: origMd5,
-          optsSig: optsSig,
-          newVer: newVer,
-          newMd5: newMd5,
-          ts: Date.now(),
-        });
-
-        info.cfgVersion = newVer;
-        info.md5 = newMd5;
-        info.url = appendQueryParam(origUrl, "_hzver", newVer);
-        info.isSame = false;
-        $done({ body: JSON.stringify(obj) });
-      }
-    );
   }
 
   function handleResponse() {
@@ -691,12 +737,6 @@
     }
 
     const opts = parseOptions();
-
-    if (url.indexOf("/config/getStaticConfig") !== -1) {
-      handleStaticConfigResponse(obj, opts);
-      return;
-    }
-
     let modified = false;
 
     if (url.indexOf("/start/getAppStartPage") !== -1) {
