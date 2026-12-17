@@ -23,6 +23,10 @@
     memberCenterMarketingConfig: true,
   };
 
+  const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+  const CFG_STORE_PREFIX = "hz_clean_cfg_v3_";
+  const BODY_STORE_PREFIX = "hz_clean_body_v3_";
+
   function toBool(val, fallback) {
     if (typeof val === "boolean") return val;
     if (typeof val === "number") return val !== 0;
@@ -251,21 +255,44 @@
     return "";
   }
 
-  function readStore(key) {
+  function detectCfgCodeFromUrl(url) {
+    if (url.indexOf("/frontconf/tabbarconfig_45/") !== -1) return "tabbarConfig_45";
+    if (url.indexOf("/frontconf/homeconfig_45/") !== -1) return "HomeConfig_45";
+    if (url.indexOf("/frontconf/personalconfig/") !== -1) return "PersonalConfig";
+    if (url.indexOf("/frontconf/membercentermarketingconfig/") !== -1) return "memberCenterMarketingConfig";
+    return "";
+  }
+
+  function readRawStore(key) {
     try {
       if (typeof $persistentStore !== "undefined" && $persistentStore && $persistentStore.read) {
-        const raw = $persistentStore.read(key);
-        if (raw) return JSON.parse(raw);
+        return $persistentStore.read(key) || null;
       }
     } catch (e) {}
     return null;
   }
 
-  function writeStore(key, val) {
+  function writeRawStore(key, str) {
     try {
       if (typeof $persistentStore !== "undefined" && $persistentStore && $persistentStore.write) {
-        $persistentStore.write(JSON.stringify(val), key);
+        $persistentStore.write(String(str), key);
       }
+    } catch (e) {}
+  }
+
+  function readStore(key) {
+    const raw = readRawStore(key);
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function writeStore(key, val) {
+    try {
+      writeRawStore(key, JSON.stringify(val));
     } catch (e) {}
   }
 
@@ -300,65 +327,82 @@
   }
 
   function handleHomeConfig(obj, opts) {
-    if (!obj.content || !Array.isArray(obj.content.components)) return false;
+    if (!obj.content || typeof obj.content !== "object") return false;
     let modified = false;
-    const next = [];
 
-    for (let i = 0; i < obj.content.components.length; i++) {
-      const item = obj.content.components[i];
-      const t = item && item.attributes && item.attributes.type;
+    if (Array.isArray(obj.content.components)) {
+      const next = [];
+      for (let i = 0; i < obj.content.components.length; i++) {
+        const item = obj.content.components[i];
+        const t = item && item.attributes && item.attributes.type;
 
-      if (t === "dynamic_banner") {
-        modified = true;
-        continue;
-      }
-      if (opts.removeHomeNewGuest && t === "dynamic_coupon_notice") {
-        modified = true;
-        continue;
-      }
-      if (
-        opts.removeHomeQuickEntry &&
-        (t === "dynamic_function_btn" ||
-          t === "dynamic_function_position" ||
-          t === "dynamic_function_btn_harmony" ||
-          t === "dynamic_function_btn_xcx")
-      ) {
-        modified = true;
-        continue;
-      }
-      if (
-        opts.removeHomeMember &&
-        (t === "dynamic_member_group" || t === "dynamic_member_group_new")
-      ) {
-        modified = true;
-        continue;
-      }
-      if (opts.removeHomeActivity && t === "dynamic_selection_group") {
-        modified = true;
-        continue;
-      }
-      if (opts.removeHomeAbout && t === "dynamic_huazhuWorld_group") {
-        modified = true;
-        continue;
-      }
-      if (t === "dynamic_brand_group" && opts.removeHomeBrand) {
-        modified = true;
-        continue;
-      }
-      if (t === "dynamic_brand_zone_group") {
-        if (opts.removeHomeBrand && opts.removeHomeAbout) {
+        if (t === "dynamic_banner") {
           modified = true;
           continue;
         }
-        if (opts.removeHomeAbout && item.attributes.data && item.attributes.data.footer) {
-          delete item.attributes.data.footer;
+        if (opts.removeHomeNewGuest && t === "dynamic_coupon_notice") {
+          modified = true;
+          continue;
+        }
+        if (
+          opts.removeHomeQuickEntry &&
+          (t === "dynamic_function_btn" ||
+            t === "dynamic_function_position" ||
+            t === "dynamic_function_btn_harmony" ||
+            t === "dynamic_function_btn_xcx")
+        ) {
+          modified = true;
+          continue;
+        }
+        if (
+          opts.removeHomeMember &&
+          (t === "dynamic_member_group" || t === "dynamic_member_group_new")
+        ) {
+          modified = true;
+          continue;
+        }
+        if (opts.removeHomeActivity && t === "dynamic_selection_group") {
+          modified = true;
+          continue;
+        }
+        if (opts.removeHomeAbout && t === "dynamic_huazhuWorld_group") {
+          modified = true;
+          continue;
+        }
+        if (t === "dynamic_brand_group" && opts.removeHomeBrand) {
+          modified = true;
+          continue;
+        }
+        if (t === "dynamic_brand_zone_group") {
+          if (opts.removeHomeBrand && opts.removeHomeAbout) {
+            modified = true;
+            continue;
+          }
+          if (opts.removeHomeAbout && item.attributes.data && item.attributes.data.footer) {
+            delete item.attributes.data.footer;
+            modified = true;
+          }
+        }
+        next.push(item);
+      }
+      if (modified) obj.content.components = next;
+    }
+
+    if (opts.removeHomeAbout && Array.isArray(obj.content.commonData)) {
+      for (let i = 0; i < obj.content.commonData.length; i++) {
+        const cd = obj.content.commonData[i];
+        if (
+          cd &&
+          cd.attributes &&
+          Array.isArray(cd.attributes.understandList) &&
+          cd.attributes.understandList.length > 0
+        ) {
+          cd.attributes.understandList = [];
           modified = true;
         }
       }
-      next.push(item);
     }
 
-    if (modified) obj.content.components = next;
     return modified;
   }
 
@@ -417,6 +461,22 @@
     return modified;
   }
 
+  function isCacheFresh(cached, optsSig) {
+    if (
+      !cached ||
+      cached.optsSig !== optsSig ||
+      !cached.newVer ||
+      !cached.newMd5 ||
+      !cached.origUrl
+    ) {
+      return false;
+    }
+    if (typeof cached.ts === "number" && Date.now() - cached.ts > CACHE_TTL_MS) {
+      return false;
+    }
+    return true;
+  }
+
   function handleRequest() {
     if (typeof $request === "undefined" || !$request) {
       $done({});
@@ -425,6 +485,28 @@
     const url = $request.url || "";
 
     if (url.indexOf("/frontconf/") !== -1) {
+      const cfgCode = detectCfgCodeFromUrl(url);
+      const hzver = extractQueryParam(url, "_hzver");
+      if (cfgCode && hzver) {
+        const cached = readStore(CFG_STORE_PREFIX + cfgCode);
+        if (cached && cached.newVer === hzver && cached.newMd5) {
+          const cachedBody = readRawStore(BODY_STORE_PREFIX + cfgCode);
+          if (cachedBody && md5Utf8(cachedBody) === cached.newMd5) {
+            $done({
+              response: {
+                status: 200,
+                headers: {
+                  "Content-Type": "application/json;charset=UTF-8",
+                  "Cache-Control": "no-store",
+                },
+                body: cachedBody,
+              },
+            });
+            return;
+          }
+        }
+      }
+
       const headers = Object.assign({}, $request.headers || {});
       let changed = false;
       for (const k in headers) {
@@ -450,10 +532,52 @@
         $done({});
         return;
       }
-      if (bodyObj && FORCE_REFRESH_CFGS[bodyObj.cfgCode] && bodyObj.cfgVersion) {
-        bodyObj.cfgVersion = "";
-        $done({ body: JSON.stringify(bodyObj) });
-        return;
+      if (bodyObj && FORCE_REFRESH_CFGS[bodyObj.cfgCode]) {
+        const cfgCode = bodyObj.cfgCode;
+        const opts = parseOptions();
+        const optsSig = getOptsSignature(cfgCode, opts);
+        const cached = readStore(CFG_STORE_PREFIX + cfgCode);
+
+        if (isCacheFresh(cached, optsSig)) {
+          if (bodyObj.cfgVersion === cached.newVer) {
+            $done({
+              response: {
+                status: 200,
+                headers: { "Content-Type": "application/json;charset=UTF-8" },
+                body: JSON.stringify({
+                  ResultType: 0,
+                  obj: { isSame: true },
+                }),
+              },
+            });
+            return;
+          }
+          $done({
+            response: {
+              status: 200,
+              headers: { "Content-Type": "application/json;charset=UTF-8" },
+              body: JSON.stringify({
+                ResultType: 0,
+                obj: {
+                  alloIncrement: false,
+                  cfgCode: cfgCode,
+                  cfgVersion: cached.newVer,
+                  isSame: false,
+                  md5: cached.newMd5,
+                  updateConent: "",
+                  url: appendQueryParam(cached.origUrl, "_hzver", cached.newVer),
+                },
+              }),
+            },
+          });
+          return;
+        }
+
+        if (bodyObj.cfgVersion) {
+          bodyObj.cfgVersion = "";
+          $done({ body: JSON.stringify(bodyObj) });
+          return;
+        }
       }
     }
 
@@ -475,10 +599,20 @@
     const origUrl = String(info.url);
     const origMd5 = String(info.md5 || "");
     const optsSig = getOptsSignature(cfgCode, opts);
-    const storeKey = "hz_clean_cfg_v2_" + cfgCode;
+    const storeKey = CFG_STORE_PREFIX + cfgCode;
+    const bodyKey = BODY_STORE_PREFIX + cfgCode;
     const cached = readStore(storeKey);
 
-    if (cached && cached.origMd5 === origMd5 && cached.optsSig === optsSig && cached.newVer && cached.newMd5) {
+    if (
+      cached &&
+      cached.origMd5 === origMd5 &&
+      cached.optsSig === optsSig &&
+      cached.newVer &&
+      cached.newMd5 &&
+      readRawStore(bodyKey)
+    ) {
+      cached.ts = Date.now();
+      writeStore(storeKey, cached);
       info.cfgVersion = cached.newVer;
       info.md5 = cached.newMd5;
       info.url = appendQueryParam(origUrl, "_hzver", cached.newVer);
@@ -517,11 +651,14 @@
         const outBody = JSON.stringify(cfgObj);
         const newMd5 = md5Utf8(outBody);
 
+        writeRawStore(bodyKey, outBody);
         writeStore(storeKey, {
+          origUrl: origUrl,
           origMd5: origMd5,
           optsSig: optsSig,
           newVer: newVer,
           newMd5: newMd5,
+          ts: Date.now(),
         });
 
         info.cfgVersion = newVer;
