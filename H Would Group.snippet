@@ -1,6 +1,8 @@
-# name: 华住会去广告
-# author: 杏九
-# desc: 移除华住会弹窗广告、搜索推荐词、酒店详情页附近推荐 精简首页/我的页/会员页
+#!name = 华住会去广告
+#!desc = 移除华住会弹窗广告、搜索推荐词、酒店详情页附近推荐 精简首页/我的页/会员页
+#!author=杏九
+#!homepage = https://github.com/xingjiu29/H-Would-Group
+#!tag = 去广告
 
 ^https:\/\/hweb-manager\.huazhu\.com\/config\/getStaticConfig url script-request-body https://raw.githubusercontent.com/xingjiu29/H-Would-Group/refs/heads/main/H%20Would%20Group-QX.js
 ^https:\/\/res-pub\.huazhu\.com\/frontconf\/(tabbarconfig_45|homeconfig_45|personalconfig|membercentermarketingconfig)\/ url script-request-header https://raw.githubusercontent.com/xingjiu29/H-Would-Group/refs/heads/main/H%20Would%20Group-QX.js
